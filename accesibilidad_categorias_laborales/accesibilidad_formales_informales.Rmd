@@ -1,0 +1,437 @@
+---
+title: "Accesibilidad al alquiler comparando trabajadores formales e informales"
+output: html_document
+date: "2025-08-24"
+---
+
+```{r setup, include=FALSE}
+# Configura el entorno y carga las librerías necesarias
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+library(Hmisc)
+library(dplyr)
+library(tidyr)
+library(purrr)
+library(ineq)
+library(terra)
+library(ggplot2)
+library(tmap)
+library(eph)
+library(tidyverse)
+library(kableExtra)
+library(scales)
+library(spatstat.geom)
+library(RColorBrewer)
+library(viridis)
+```
+
+```{r}
+# 1. Funciones auxiliares
+get_quintile_table <- function(df) {
+  calculate_quintile_stats <- function(data, weights, income) {
+    quintile_cuts <- wtd.quantile(income, weights = weights, probs = seq(0.2, 0.8, 0.2))
+    q1_median <- weighted.median(income[income <= quintile_cuts[1]], w = weights[income <= quintile_cuts[1]], na.rm = TRUE)
+    q2_median <- weighted.median(income[income > quintile_cuts[1] & income <= quintile_cuts[2]], w = weights[income > quintile_cuts[1] & income <= quintile_cuts[2]], na.rm = TRUE)
+    q3_median <- weighted.median(income[income > quintile_cuts[2] & income <= quintile_cuts[3]], w = weights[income > quintile_cuts[2] & income <= quintile_cuts[3]], na.rm = TRUE)
+    q4_median <- weighted.median(income[income > quintile_cuts[3] & income <= quintile_cuts[4]], w = weights[income > quintile_cuts[3] & income <= quintile_cuts[4]], na.rm = TRUE)
+    q5_median <- weighted.median(income[income > quintile_cuts[4]], w = weights[income > quintile_cuts[4]], na.rm = TRUE)
+    c(Q1 = q1_median/1291, Q2 = q2_median/1291, Q3 = q3_median/1291, Q4 = q4_median/1291, Q5 = q5_median/1291)
+  }
+  results <- calculate_quintile_stats(df, df$PONDIH, df$P47T)
+  tibble(!!!results, n = sum(df$PONDIH))
+}
+
+make_categorical <- function(val, medians, umbral) {
+  medians <- as.numeric(medians)
+  q1 <- medians[1] * umbral
+  q2 <- medians[2] * umbral
+  q3 <- medians[3] * umbral
+  q4 <- medians[4] * umbral
+  q5 <- medians[5] * umbral
+  val_transformed <- val * 0.9289 * 35 
+  m <- matrix(c(-Inf, q1, 1, q1, q2, 2, q2, q3, 3, q3, q4, 4, q4, q5, 5, q5, Inf, 6), ncol=3, byrow=TRUE)
+  result <- classify(val_transformed, m)
+  return(result)
+}
+
+create_raster_groups <- function(val, tabla, group_name) {
+  medians <- tabla %>% select(Q1, Q2, Q3, Q4, Q5)
+  medians <- as.numeric(medians[1, ])
+  thresholds <- c(0.3, 0.5, 0.7)
+  
+  # TAREA 2: Etiquetas corregidas
+  name_suffix <- c("hasta 30%", "hasta 50%", "hasta 70%")
+  
+  result_list <- vector("list", length(thresholds))
+  for(i in seq_along(thresholds)) {
+    rast <- make_categorical(val, medians, thresholds[i])
+    cats <- data.frame(ID = 1:6, category = c("Q1", "Q2", "Q3", "Q4", "Q5", "Sin Acceso"))
+    levels(rast) <- cats
+    result_list[[i]] <- rast
+  }
+  out <- do.call(c, result_list)
+  names(out) <- sprintf("%s_%s", group_name, name_suffix)
+  return(out)
+}
+
+create_lorenz_data <- function(gini_df) {
+  map_df(1:nrow(gini_df), function(i) {
+    grupo <- gini_df$Grupo[i]
+    income_dedication <- gini_df$Income_Dedication[i]
+    
+    # 1. Extraer los valores de Q1 a Q5
+    cols_to_use <- c("Q1", "Q2", "Q3", "Q4", "Q5")
+    # Nota: Los valores en gini_df ya son proporciones respecto al área total de la ciudad.
+    values_original_proportion <- as.numeric(gini_df[i, cols_to_use]) 
+    
+    # 2. Calcular el Total Acumulado (área accesible respecto al total de la ciudad)
+    total_accessible_area = sum(values_original_proportion, na.rm = TRUE)
+    
+    if(total_accessible_area > 0) {
+      # 3. NORMALIZACIÓN CRÍTICA: Convertir Q1-Q5 a proporciones relativas del área accesible
+      # Este vector suma 1 y es lo que la curva de Lorenz debe usar.
+      normalized_values <- values_original_proportion / total_accessible_area 
+      
+      l_curve <- Lc(normalized_values) 
+      data.frame(
+        Grupo = grupo,
+        Income_Dedication = income_dedication,
+        Cumulative_Population_Share = l_curve$p, # Eje X (0, 0.2, 0.4, 0.6, 0.8, 1.0)
+        Cumulative_Accessibility_Share = l_curve$L # Eje Y
+      )
+    } else { NULL }
+  })
+}
+
+create_lorenz_plot_comparative <- function(lorenz_data) {
+  # TAREA 2: Asegurar que los facet-wrap usen las nuevas etiquetas
+  lorenz_data$Income_Dedication <- factor(lorenz_data$Income_Dedication, 
+                                          levels = c("hasta 30%", 
+                                                     "hasta 50%", 
+                                                     "hasta 70%"))
+  
+  line_data <- distinct(lorenz_data, Income_Dedication)
+  
+  ggplot(lorenz_data, aes(x = Cumulative_Population_Share, y = Cumulative_Accessibility_Share, color = Grupo)) +
+    geom_abline(data = line_data, aes(intercept = 0, slope = 1), linetype = "dashed", color = "grey", inherit.aes = FALSE) +
+    geom_line(size = 1.2) + 
+    facet_wrap(~ Income_Dedication) +
+    labs(
+      x = "Proporción acumulada de población", 
+      y = "Proporción acumulada de acceso a la ciudad",
+      color = "Grupo de Trabajadores"
+    ) +
+    scale_color_manual(values = c("Formales" = "orange", "Informales" = "red")) +
+    scale_x_continuous(limits = c(0, 1), breaks = seq(0, 1, 0.2)) +
+    scale_y_continuous(limits = c(0, 1), breaks = seq(0, 1, 0.2)) +
+    theme_minimal() + 
+    theme(
+      plot.title = element_text(hjust = 0.5, size = 16, face = "bold"),
+      axis.title = element_text(size = 10),
+      axis.text = element_text(size = 8),
+      legend.position = "bottom",
+      strip.text = element_text(size = 11, face = "bold"),
+      panel.spacing = unit(1, "lines"),
+      aspect.ratio = 1
+    )
+}
+
+create_maps <- function(all_groups, pal, nombres_leyenda) {
+  maps <- map(1:nlyr(all_groups), ~{
+    tm_shape(all_groups[[.x]]) + 
+      tm_raster(palette = pal, legend.show = FALSE, alpha = 0.8) + 
+      tm_layout(main.title = names(all_groups)[.x], main.title.size = 1.2) + 
+      tm_legend(show = FALSE)
+  })
+  names(maps) <- names(all_groups)
+  
+  legend <- tm_shape(all_groups[[1]]) +
+    tm_raster(palette = pal, title = "Quintiles", labels = nombres_leyenda,
+              legend.show = TRUE, legend.is.portrait = FALSE) +
+    tm_layout(legend.only = TRUE)
+    
+  list(maps = maps, legend = legend)
+}
+```
+
+```{r}
+# 2. Filtrado de microdatos
+
+assign("has_internet_via_proxy", TRUE, environment(curl::has_internet))
+eph_raw <- get_microdata(2024, 4, "individual")
+
+eph_base <- eph_raw %>%
+  mutate(
+    clase = case_when(
+      CAT_OCUP == 2 ~ "Cuentapropista",
+      CAT_OCUP == 3 & PP07G1 == 1 & PP07G2 == 1 & PP07G3 == 1 & PP07G4 == 1 ~ "Asalariado formal",
+      CAT_OCUP == 3 ~ "Asalariado informal",
+      TRUE ~ "Otro"
+    )
+  ) %>%
+  filter(
+    CH06 >= 18, CH06 <= 65,
+    AGLOMERADO == 32,
+    P47T > 0
+  )
+
+# Grupo 1: Trabajadores Informales
+eph_informales <- eph_base %>%
+  filter(clase %in% c("Cuentapropista", "Asalariado informal")) %>%
+  mutate(grupo_analisis = "Trabajadores Informales")
+
+# Grupo 2: Trabajadores Formales
+eph_formales <- eph_base %>%
+  filter(clase == "Asalariado formal") %>%
+  mutate(grupo_analisis = "Trabajadores Formales")
+```
+
+```{r}
+# 3. Tabla Comparativa de Quintiles
+generar_tabla_conteo <- function(df, nombre_grupo) {
+  quintile_breaks <- Hmisc::wtd.quantile(df$P47T, weights = df$PONDIH, probs = seq(0, 1, 0.2), na.rm = TRUE)
+  df %>%
+    mutate(quintil = cut(P47T, breaks = quintile_breaks, labels = paste0("Quintil ", 1:5), include.lowest = TRUE)) %>%
+    group_by(quintil) %>%
+    summarise(`Población Estimada` = sum(PONDIH), .groups = 'drop') %>%
+    mutate(Grupo = nombre_grupo)
+}
+
+# Generar tablas para ambos grupos y unirlas
+tabla_informales <- generar_tabla_conteo(eph_informales, "Informales")
+tabla_formales <- generar_tabla_conteo(eph_formales, "Formales")
+tabla_comparativa_quintiles <- bind_rows(tabla_informales, tabla_formales) %>%
+  select(Grupo, quintil, `Población Estimada`)
+
+kable(tabla_comparativa_quintiles,
+      caption = "Distribución de la Población por Quintil de Ingreso (P47T) - Encuesta Permanente de Hogares",
+      digits = 0,
+      format.args = list(big.mark = ".", decimal.mark = ",")) %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed")) %>%
+  group_rows(index = c("Informales" = 5, "Formales" = 5))
+
+```
+
+```{r}
+
+# 4. Estadisticas descriptivas
+
+val_r_const <- rast("C:/Users/pcusu/Desktop/Tesis Di Tella 2025/vut_sin_calles_ni_ev.tif") / 1291.81 * 0.9289 * 35
+costo_usd_m2 <- values(val_r_const, na.rm = TRUE)
+tabla_costo <- tibble(
+  Estadística = c("Mínimo", "Máximo", "Media", "Mediana", "Desv. Estándar"),
+  `Costo Acceso (USD/m²)` = c(
+    min(costo_usd_m2, na.rm = TRUE), max(costo_usd_m2, na.rm = TRUE),
+    mean(costo_usd_m2, na.rm = TRUE), median(costo_usd_m2, na.rm = TRUE),
+    sd(costo_usd_m2, na.rm = TRUE)
+  )
+)
+
+# Función para generar la tabla de estadísticas de ingreso
+generar_tabla_ingreso <- function(eph_df) {
+  quintile_breaks <- Hmisc::wtd.quantile(eph_df$P47T, weights = eph_df$PONDIH, probs = seq(0, 1, 0.2), na.rm = TRUE)
+  eph_con_quintil <- eph_df %>%
+    mutate(quintil = cut(P47T, breaks = quintile_breaks, labels = paste0("Q", 1:5), include.lowest = TRUE))
+  
+  # TAREA 2: Etiquetas corregidas
+  umbrales <- c("hasta 30% del ingreso total" = 0.3, "hasta 50% del ingreso total" = 0.5, "hasta 70% del ingreso total" = 0.7)
+  
+  lista_stats_ingreso <- lapply(names(umbrales), function(nombre_umbral) {
+    umbral_val <- umbrales[[nombre_umbral]]
+    
+    eph_con_quintil %>%
+      mutate(ingreso_disponible = P47T * umbral_val) %>%
+      group_by(quintil) %>%
+      filter(!is.na(quintil)) %>%
+      summarise(
+        Media = as.numeric(Hmisc::wtd.mean(ingreso_disponible, weights = PONDIH, na.rm = TRUE)),
+        Mediana = as.numeric(Hmisc::wtd.quantile(ingreso_disponible, weights = PONDIH, probs = 0.5, na.rm = TRUE)),
+        Mínimo = min(ingreso_disponible, na.rm = TRUE),
+        Máximo = max(ingreso_disponible, na.rm = TRUE),
+        `Desv. Estándar` = as.numeric(sqrt(Hmisc::wtd.var(ingreso_disponible, weights = PONDIH, na.rm = TRUE))),
+        .groups = 'drop'
+      ) %>%
+      mutate(across(where(is.numeric), ~ . / 1291)) %>%
+      pivot_longer(cols = -quintil, names_to = "Estadística") %>%
+      pivot_wider(names_from = quintil, values_from = value) %>%
+      setNames(c("Estadística", paste0(names(.)[-1], "_", nombre_umbral)))
+  })
+  
+  reduce(lista_stats_ingreso, full_join, by = "Estadística")
+}
+
+# Generar y mostrar la tabla para informales
+tabla_ingreso_informales <- generar_tabla_ingreso(eph_informales)
+tabla_final_informales <- left_join(tabla_costo, tabla_ingreso_informales, by = "Estadística")
+
+kable(tabla_final_informales, 
+      digits = 2, 
+      caption = "Estadísticas descriptivas en relación al porcentaje de ingreso dedicado a un alquiler (Trabajadores Informales)",
+      col.names = c("Estadística", "Costo Acceso (USD/m²)", rep(paste0("Q", 1:5), 3)),
+      format.args = list(big.mark = ".", decimal.mark = ",")) %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed", "responsive"), font_size = 10) %>%
+  # TAREA 2: Encabezados corregidos
+  add_header_above(c(" " = 2, "Dedicación de Ingreso (hasta 30%)" = 5, "Dedicación de Ingreso (hasta 50%)" = 5, "Dedicación de Ingreso (hasta 70%)" = 5),
+                   background = "#D3D3D3", color = "black", bold = TRUE) %>%
+  scroll_box(width = "100%")
+```
+
+```{r}
+# 5. Estadísticas Descriptivas: Trabajadores Formales
+
+# Generar y mostrar la tabla para formales
+tabla_ingreso_formales <- generar_tabla_ingreso(eph_formales)
+tabla_final_formales <- left_join(tabla_costo, tabla_ingreso_formales, by = "Estadística")
+
+kable(tabla_final_formales, 
+      digits = 2, 
+      caption = "Estadísticas descriptivas en relación al porcentaje de ingreso dedicado a un alquiler (Trabajadores Formales)",
+      col.names = c("Valor", "Costo Acceso (USD/m²)", rep(paste0("Q", 1:5), 3)),
+      format.args = list(big.mark = ".", decimal.mark = ",")) %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed", "responsive"), font_size = 10) %>%
+  # TAREA 2: Encabezados corregidos
+  add_header_above(c(" " = 2, "Dedicación de Ingreso (hasta 30%)" = 5, "Dedicación de Ingreso (hasta 50%)" = 5, "Dedicación de Ingreso (hasta 70%)" = 5),
+                   background = '#D3D3D3', color = "black", bold = TRUE) %>%
+  scroll_box(width = "100%")
+```
+
+```{r}
+# 6. Visualización del Valor del Suelo
+
+val <- rast("C:/Users/pcusu/Desktop/Tesis Di Tella 2025/vut_sin_calles_ni_ev.tif") / 1291.81
+
+tm_shape(val) +
+  tm_raster(
+    title = "USD/m²", 
+    palette = "OrRd",      
+    style = "jenks", 
+    n = 4, 
+    alpha = 0.85             
+  ) +
+  tm_layout(
+    main.title = "Valor de alquiler (CABA)",
+    main.title.size = 1.2,
+    legend.position = c("right", "bottom"),
+    legend.bg.color = "white",
+    legend.bg.alpha = 0.7
+  )
+```
+
+```{r}
+# Para Informales
+tabla_quintiles_informales <- get_quintile_table(eph_informales)
+mapas_informales <- create_raster_groups(val, tabla_quintiles_informales, "Informales")
+
+# Para Formales
+tabla_quintiles_formales <- get_quintile_table(eph_formales)
+mapas_formales <- create_raster_groups(val, tabla_quintiles_formales, "Formales")
+
+# Paleta y leyenda
+colores_quintiles <- rev(brewer.pal(5, "YlOrRd"))
+pal <- c(colores_quintiles, "#4D4D4D")
+nombres_leyenda <- c("Q1", "Q2", "Q3", "Q4", "Q5", "Sin Acceso")
+```
+
+```{r funcion-gini}
+
+## 8. Función para calcular Gini y frecuencias adaptada a ambos grupos
+
+calcular_gini_freq <- function(raster_group, group_prefix) {
+  freq_list <- map(1:nlyr(raster_group), ~{
+    freq_data <- freq(raster_group[[.x]])
+    data.frame(Group = names(raster_group)[.x], value = freq_data$value, count = freq_data$count)
+  })
+
+  df_a <- do.call(rbind, freq_list) %>%
+    filter(!is.na(value)) %>%
+    mutate(value = factor(value, levels = c("Q1", "Q2", "Q3", "Q4", "Q5", "Sin Acceso"))) %>%
+    pivot_wider(names_from = value, values_from = count, values_fill = 0)
+    
+  expected_cols <- c("Q1", "Q2", "Q3", "Q4", "Q5", "Sin Acceso")
+  for (col in expected_cols) {
+    if (!col %in% names(df_a)) { df_a[[col]] <- 0 }
+  }
+  
+  # Calcula las proporciones (BASADO EN EL ÁREA TOTAL, Q1-Q5 + No access)
+  df_proporciones <- df_a %>%
+    select(-Group) %>%
+    mutate(across(everything(), ~ . / rowSums(across(everything()))))
+    
+  # TAREA 3: Calcula Gini SÓLO SOBRE QUINTILES DE ACCESO (Q1-Q5)
+  df_gini_data_solo_acceso <- df_a %>% select(Q1, Q2, Q3, Q4, Q5)
+  
+  gini_coefs <- map_dbl(1:nrow(df_gini_data_solo_acceso), ~{
+    valores_acceso <- as.numeric(df_gini_data_solo_acceso[.x, ])
+    if(sum(valores_acceso, na.rm = TRUE) > 0) {
+      ineq(valores_acceso, type="Gini")
+    } else {
+      NA # No hay acceso, Gini no es aplicable
+    }
+  })
+  
+  # Unir proporciones (tabla) y Gini (calculado sobre Q1-Q5)
+  df_proporciones %>%
+    mutate(
+      # TAREA 2: Etiquetas corregidas
+      Income_Dedication = c("hasta 30%", "hasta 50%", "hasta 70%"),
+      Gini = round(gini_coefs, 3),
+      Grupo = group_prefix,
+      # TAREA 1: Agregar el total acumulado (suma de proporciones de acceso)
+      `Total Acumulado` = Q1 + Q2 + Q3 + Q4 + Q5
+    ) %>%
+    # TAREA 1: Reordenar las columnas
+    select(Grupo, Income_Dedication, Q1, Q2, Q3, Q4, Q5, `Total Acumulado`, `Sin Acceso`, Gini)
+}
+
+# Calcular para ambos grupos y unir
+gini_informales <- calcular_gini_freq(mapas_informales, "Informales")
+gini_formales <- calcular_gini_freq(mapas_formales, "Formales")
+gini_comparativa <- bind_rows(gini_informales, gini_formales)
+```
+
+```{r}
+
+# 9. Tabla de Resultados Comparativa (Gini y Porcentajes de acceso)
+gini_table_comparativa <- gini_comparativa %>%
+  # TAREA 1: Formatear la nueva columna "Total Acumulado"
+  mutate(across(c(Q1, Q2, Q3, Q4, Q5, `Total Acumulado`, `Sin Acceso`), ~scales::percent(., accuracy=0.01))) %>%
+  # TAREA 2: Etiqueta corregida
+  rename(`Dedicación de Ingreso` = Income_Dedication)
+
+kable(gini_table_comparativa,
+      caption = "Acceso a la ciudad a partir de umbrales de ingreso dedicado al alquiler e indice Gini por grupo de Trabajadores",
+      format = "html",
+      # TAREA 1: Aumentar el número de columnas alineadas a 'r' (de 7 a 8)
+      align = c('l', 'l', rep('r', 8))) %>%
+  kable_styling(bootstrap_options = c("striped", "hover")) %>%
+  group_rows(index = c("Informales" = 3, "Formales" = 3))
+```
+
+```{r}
+
+# 10. Visualización Comparativa de Mapas de Accesibilidad
+# Crear listas de mapas para cada grupo
+map_list_informales <- create_maps(mapas_informales, pal, nombres_leyenda)
+map_list_formales <- create_maps(mapas_formales, pal, nombres_leyenda)
+
+# Organizar todos los mapas en una sola grilla
+mapas_combinados <- tmap_arrange(
+  map_list_informales$maps[[1]], map_list_formales$maps[[1]],
+  map_list_informales$maps[[2]], map_list_formales$maps[[2]],
+  map_list_informales$maps[[3]], map_list_formales$maps[[3]],
+  ncol = 2, nrow = 3
+)
+
+# Mostrar la grilla de mapas y luego la leyenda
+print(mapas_combinados)
+print(map_list_informales$legend)
+```
+
+```{r}
+# 11. Visualización Comparativa de Curvas de Lorenz
+
+# Ejecución
+lorenz_data_comparative <- create_lorenz_data(gini_comparativa)
+lorenz_plot_comparative <- create_lorenz_plot_comparative(lorenz_data_comparative)
+
+print(lorenz_plot_comparative)
+```
